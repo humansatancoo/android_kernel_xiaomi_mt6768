@@ -1,81 +1,210 @@
-name: Build mt6768 KernelSU Next
+name: Build Kernel LOS 20 merlinx + KSUN
 
 on:
   workflow_dispatch:
     inputs:
-      device:
-        description: "Codename (needs <codename>_defconfig, e.g. merlin, lancelot)"
-        required: true
-        default: merlin
+      repo:
+        description: "Repo kernel"
+        default: "LineageOS/android_kernel_xiaomi_mt6768"
+      branch:
+        description: "Branch"
+        default: "lineage-20"
+      ksun_ref:
+        description: "KernelSU-Next (legacy = terbaru untuk non-GKI)"
+        default: "legacy"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    env:
-      DEVICE: ${{ inputs.device }}
     steps:
-      - name: Install dependencies
+      - name: Pasang dependensi
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip cpio python3 \
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip python3 \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Get kernel source
-        run: git clone --depth=1 -b lineage-20 https://github.com/LineageOS/android_kernel_xiaomi_mt6768 kernel
+      - name: Clone kernel
+        run: git clone --depth=1 -b "${{ inputs.branch }}" "https://github.com/${{ inputs.repo }}" kernel
 
-      - name: Get AOSP clang
-        run: |
-          mkdir clang
-          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz | tar -xz -C clang
+      - name: Clone Clang r416183b
+        run: git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b clang
 
-      - name: Add KernelSU Next (legacy, non-GKI)
+      - name: Integrasi KernelSU-Next (manual hook)
         working-directory: kernel
-        run: curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s legacy
+        run: |
+          git clone https://github.com/KernelSU-Next/KernelSU-Next KernelSU-Next
+          git -C KernelSU-Next checkout "${{ inputs.ksun_ref }}"
+          git -C KernelSU-Next log -1 --oneline
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          cat > ../hook.py <<'PYEOF'
+          import re, sys
+
+          def patch(path, anchor, add, before=False, count=1):
+              s = open(path).read()
+              hits = list(re.finditer(anchor, s, re.M))
+              if len(hits) != count:
+                  sys.exit(f"{path}: anchor {anchor!r} cocok {len(hits)}x, harusnya {count}x")
+              for m in reversed(hits):
+                  i = m.start() if before else m.end()
+                  s = s[:i] + add + s[i:]
+              open(path, "w").write(s)
+
+          def decl(path, func, text):
+              patch(path, func, "#ifdef CONFIG_KSU_MANUAL_HOOK\n" + text + "\n#endif\n\n", before=True)
+
+          def call(path, anchor, text, before=False):
+              patch(path, anchor, "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + text + "\n#endif\n", before)
+
+          # execve
+          f = "fs/exec.c"
+          decl(f, r"^static int do_execveat_common\(",
+               "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+               "\t\t\t       void *argv, void *envp, int *flags);")
+          call(f, r"^static int do_execveat_common\([^{]*\{\n(?:\t.*\n)+?(?=\n)",
+               "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);")
+
+          # faccessat
+          f = "fs/open.c"
+          decl(f, r"^SYSCALL_DEFINE3\(faccessat,",
+               "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+               "\t\t\t\tint *mode, int *flags);")
+          call(f, r"^SYSCALL_DEFINE3\(faccessat,[^{]*\{\n(?:\t.*\n)+?(?=\n)",
+               "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);")
+
+          # stat
+          f = "fs/stat.c"
+          decl(f, r"^SYSCALL_DEFINE4\(newfstatat,",
+               "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+               "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf);\n"
+               "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
+               "extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf);\n"
+               "#endif")
+          for name in ("newfstatat", "fstatat64"):
+              call(f, rf"^SYSCALL_DEFINE4\({name},[^{{]*\{{\n\tstruct kstat stat;\n\tint error;\n",
+                   "\tksu_handle_stat(&dfd, &filename, &flag);")
+          for name, fn in (("newfstat", "newfstat_ret"), ("fstat64", "fstat64_ret")):
+              call(f, rf"^SYSCALL_DEFINE2\({name},[^{{]*\{{[^}}]*?(?=\n\treturn error;)",
+                   f"\tksu_handle_{fn}(&fd, &statbuf);")
+
+          # read (init.rc)
+          f = "fs/read_write.c"
+          decl(f, r"^SYSCALL_DEFINE3\(read,", "extern void ksu_handle_sys_read(unsigned int fd);")
+          call(f, r"^SYSCALL_DEFINE3\(read,[^{]*\{\n(?:\t.*\n)+?(?=\n)", "\tksu_handle_sys_read(fd);")
+
+          # supercall
+          f = "kernel/reboot.c"
+          decl(f, r"^SYSCALL_DEFINE4\(reboot,",
+               "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n"
+               "\t\t\t\t void __user **arg);")
+          call(f, r"^SYSCALL_DEFINE4\(reboot,[^{]*\{\n(?:\t.*\n)+?(?=\n)",
+               "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")
+
+          # safe mode (volume bawah)
+          f = "drivers/input/input.c"
+          decl(f, r"^static void input_handle_event\(",
+               "extern int ksu_handle_input_handle_event(unsigned int *type,\n"
+               "\t\t\t\t\t unsigned int *code, int *value);")
+          call(f, r"^static void input_handle_event\([^{]*\{\n(?:\t.*\n)+?(?=\n)",
+               "\tksu_handle_input_handle_event(&type, &code, &value);")
+          print("Semua hook terpasang")
+          PYEOF
+          cat > ../compat.py <<'PYEOF'
+          # Fix sementara: KSUN legacy terbaru memakai tipe/konstanta yang belum ada di 4.14
+          p = "KernelSU-Next/kernel/policy/uid_policy.c"
+          try:
+              s = open(p).read()
+          except FileNotFoundError:
+              raise SystemExit(0)
+          if "KSU_POLL_COMPAT" not in s:
+              fix = """
+          /* KSU_POLL_COMPAT */
+          #include <linux/version.h>
+          #include <linux/poll.h>
+          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+          typedef unsigned int __poll_t;
+          #ifndef EPOLLIN
+          #define EPOLLIN POLLIN
+          #define EPOLLRDNORM POLLRDNORM
+          #endif
+          #endif
+          """
+              i = s.index("\n", s.rindex("\n#include ") + 1) + 1
+              open(p, "w").write(s[:i] + fix + s[i:])
+          PYEOF
+          python3 ../hook.py
+          python3 ../compat.py
 
       - name: Build
         working-directory: kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          CFG="arch/arm64/configs/${DEVICE}_defconfig"
-          if [ ! -f "$CFG" ]; then
-            echo "No $CFG. Available:"; ls arch/arm64/configs; exit 1
-          fi
-          cat >> "$CFG" <<'CONF'
-          CONFIG_MODULES=y
-          CONFIG_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_OVERLAY_FS=y
-          CONFIG_KSU=y
-          CONFIG_KSU_KPROBES_HOOK=y
-          CONF
-          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-          make $ARGS ${DEVICE}_defconfig
-          for o in KSU KPROBES KSU_KPROBES_HOOK; do
-            grep -q "^CONFIG_$o=y" out/.config || { echo "CONFIG_$o was not enabled"; exit 1; }
-          done
-          make -j"$(nproc)" $ARGS
+          export KBUILD_BUILD_USER=github KBUILD_BUILD_HOST=actions
 
-      - name: Package AnyKernel3 zip
+          if [ -f arch/arm64/configs/merlin_defconfig ]; then
+            DEFCONFIG=merlin_defconfig
+          elif [ -f arch/arm64/configs/vendor/merlin_defconfig ]; then
+            DEFCONFIG=vendor/merlin_defconfig
+          else
+            echo "Defconfig merlin tidak ditemukan:"
+            find arch/arm64/configs -name '*merlin*' -o -name '*mt6768*'
+            exit 1
+          fi
+
+          MAKE_ARGS=(O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
+
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_OVERLAY_FS=y\n' >> "arch/arm64/configs/$DEFCONFIG"
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+
+          # Urutan penting: header SELinux dulu, lalu KSU (menambal source), baru full build
+          set -o pipefail
+          {
+            make "${MAKE_ARGS[@]}" -j"$(nproc)" security/selinux/
+            make "${MAKE_ARGS[@]}" -j"$(nproc)" drivers/kernelsu/
+            make "${MAKE_ARGS[@]}" -j"$(nproc)"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Buat zip AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
-          rm -rf ak3/.git
-          BOOT=kernel/out/arch/arm64/boot
-          if [ -f $BOOT/Image.gz-dtb ]; then cp $BOOT/Image.gz-dtb ak3/; else cp $BOOT/Image.gz ak3/; fi
-          cat > ak3/anykernel.sh <<EOF2
+          rm -rf ak3/.git ak3/README.md
+          cp kernel/out/arch/arm64/boot/Image.gz ak3/
+          cat > ak3/anykernel.sh <<'EOF'
           properties() { '
-          kernel.string=KernelSU Next for $DEVICE
+          kernel.string=LineageOS 20 merlinx + KernelSU-Next
           do.devicecheck=1
-          device.name1=$DEVICE
+          do.modules=0
+          do.cleanup=1
+          device.name1=merlin
+          device.name2=merlinx
+          device.name3=merlinnfc
           '; }
           BLOCK=/dev/block/by-name/boot;
           IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
           . tools/ak3-core.sh;
           split_boot;
           flash_boot;
-          EOF2
-          cd ak3 && zip -r9 ../KSUNext-$DEVICE.zip .
+          EOF
+          cd ak3 && zip -r9 ../LOS20-merlinx-KSUN.zip .
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
         with:
-          name: KSUNext-${{ inputs.device }}
-          path: KSUNext-${{ inputs.device }}.zip
+          name: LOS20-merlinx-KSUN
+          path: LOS20-merlinx-KSUN.zip
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
