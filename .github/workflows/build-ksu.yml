@@ -1,0 +1,81 @@
+name: Build mt6768 KernelSU Next
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Codename (needs <codename>_defconfig, e.g. merlin, lancelot)"
+        required: true
+        default: merlin
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      DEVICE: ${{ inputs.device }}
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip cpio python3 \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Get kernel source
+        run: git clone --depth=1 -b lineage-20 https://github.com/LineageOS/android_kernel_xiaomi_mt6768 kernel
+
+      - name: Get AOSP clang
+        run: |
+          mkdir clang
+          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz | tar -xz -C clang
+
+      - name: Add KernelSU Next (legacy, non-GKI)
+        working-directory: kernel
+        run: curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s legacy
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          CFG="arch/arm64/configs/${DEVICE}_defconfig"
+          if [ ! -f "$CFG" ]; then
+            echo "No $CFG. Available:"; ls arch/arm64/configs; exit 1
+          fi
+          cat >> "$CFG" <<'CONF'
+          CONFIG_MODULES=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_KSU=y
+          CONFIG_KSU_KPROBES_HOOK=y
+          CONF
+          ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          make $ARGS ${DEVICE}_defconfig
+          for o in KSU KPROBES KSU_KPROBES_HOOK; do
+            grep -q "^CONFIG_$o=y" out/.config || { echo "CONFIG_$o was not enabled"; exit 1; }
+          done
+          make -j"$(nproc)" $ARGS
+
+      - name: Package AnyKernel3 zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git
+          BOOT=kernel/out/arch/arm64/boot
+          if [ -f $BOOT/Image.gz-dtb ]; then cp $BOOT/Image.gz-dtb ak3/; else cp $BOOT/Image.gz ak3/; fi
+          cat > ak3/anykernel.sh <<EOF2
+          properties() { '
+          kernel.string=KernelSU Next for $DEVICE
+          do.devicecheck=1
+          device.name1=$DEVICE
+          '; }
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF2
+          cd ak3 && zip -r9 ../KSUNext-$DEVICE.zip .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KSUNext-${{ inputs.device }}
+          path: KSUNext-${{ inputs.device }}.zip
