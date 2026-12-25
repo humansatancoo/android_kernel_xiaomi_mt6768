@@ -137,6 +137,20 @@ jobs:
           python3 ../hook.py
           python3 ../compat.py
 
+      - name: Log diagnosa charger (hanya membaca register)
+        working-directory: kernel
+        run: |
+          python3 - <<'PYEOF'
+          p = "drivers/power/supply/mediatek/charger/smb1351-charger.c"
+          s = open(p).read()
+          a = "\thvdcp_rerun_aicl_count = 0;\n\tif (hvdcp_status & CHECK_HVDCP_9V_12V) {"
+          assert s.count(a) == 1, "anchor tidak cocok"
+          log = ("\t{\n\t\tu8 r12 = 0;\n"
+                 "\t\tsmb1351_read_reg(chip, HVDCP_BATT_MISSING_CTRL_REG, &r12);\n"
+                 "\t\tpr_err(\"CEK9V reg12=0x%02x status7=0x%02x\\n\", r12, hvdcp_status);\n\t}\n")
+          open(p, "w").write(s.replace(a, log + a))
+          PYEOF
+
       - name: Build
         working-directory: kernel
         run: |
