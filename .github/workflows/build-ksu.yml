@@ -1,4 +1,4 @@
-name: Build Kernel LOS 20 merlinx + KSUN
+name: Build Kernel LOS 20 merlinx + KSUN + SuSFS
 
 on:
   workflow_dispatch:
@@ -10,8 +10,11 @@ on:
         description: "Branch"
         default: "lineage-20"
       ksun_ref:
-        description: "KernelSU-Next (legacy = terbaru untuk non-GKI)"
-        default: "legacy"
+        description: "Commit KSUN legacy-susfs-v2 (fork sidex15)"
+        default: "d999a2aff11575c6e2f520129ecffb7c6058fb02"
+      susfs_ref:
+        description: "Commit patch SuSFS 4.14 (JackA1ltman)"
+        default: "fc762760776a3e08e8a417d683acb0cbc9ce862f"
 
 jobs:
   build:
@@ -29,16 +32,33 @@ jobs:
       - name: Clone Clang r416183b
         run: git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b clang
 
-      - name: Integrasi KernelSU-Next (manual hook)
+      - name: Integrasi SuSFS + KernelSU-Next (manual hook)
         working-directory: kernel
         run: |
-          git clone https://github.com/KernelSU-Next/KernelSU-Next KernelSU-Next
+          curl -fsSL "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${{ inputs.susfs_ref }}/Patches/Patch/susfs_patch_to_4.14.patch" -o ../susfs.patch
+          patch -p1 --fuzz=3 < ../susfs.patch
+
+          git clone https://github.com/sidex15/KernelSU-Next KernelSU-Next
           git -C KernelSU-Next checkout "${{ inputs.ksun_ref }}"
           git -C KernelSU-Next log -1 --oneline
           ln -s ../KernelSU-Next/kernel drivers/kernelsu
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
+          cat > ../susfix.py <<'PYEOF'
+          # Potongan smaps di patch SuSFS salah tempat pada 4.14.320: pindahkan ke posisi yang benar
+          import re
+          p = "fs/proc/task_mmu.c"
+          s = open(p).read()
+          s, a = re.subn(r"#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\) \{\n\t\tif \(!rollup_mode\).*?#endif[^\n]*\n",
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\treturn;\n#endif\n", s, flags=re.S)
+          s, b = re.subn(r"#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif[^\n]*\n", "", s)
+          i = s.index("static int show_smap(struct seq_file *m, void *v)")
+          j = s.index("\tsmap_gather_stats(vma, &mss);", i)
+          s = s[:j] + "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n\t\tm_cache_vma(m, vma);\n\t\treturn 0;\n\t}\n#endif\n" + s[j:]
+          assert a == 1 and b == 1, (a, b)
+          open(p, "w").write(s)
+          PYEOF
           cat > ../hook.py <<'PYEOF'
           import re, sys
 
@@ -111,45 +131,8 @@ jobs:
                "\tksu_handle_input_handle_event(&type, &code, &value);")
           print("Semua hook terpasang")
           PYEOF
-          cat > ../compat.py <<'PYEOF'
-          # Fix sementara: KSUN legacy terbaru memakai tipe/konstanta yang belum ada di 4.14
-          p = "KernelSU-Next/kernel/policy/uid_policy.c"
-          try:
-              s = open(p).read()
-          except FileNotFoundError:
-              raise SystemExit(0)
-          if "KSU_POLL_COMPAT" not in s:
-              fix = """
-          /* KSU_POLL_COMPAT */
-          #include <linux/version.h>
-          #include <linux/poll.h>
-          #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
-          typedef unsigned int __poll_t;
-          #ifndef EPOLLIN
-          #define EPOLLIN POLLIN
-          #define EPOLLRDNORM POLLRDNORM
-          #endif
-          #endif
-          """
-              i = s.index("\n", s.rindex("\n#include ") + 1) + 1
-              open(p, "w").write(s[:i] + fix + s[i:])
-          PYEOF
+          python3 ../susfix.py
           python3 ../hook.py
-          python3 ../compat.py
-
-      - name: Log diagnosa charger (hanya membaca register)
-        working-directory: kernel
-        run: |
-          python3 - <<'PYEOF'
-          p = "drivers/power/supply/mediatek/charger/smb1351-charger.c"
-          s = open(p).read()
-          a = "\thvdcp_rerun_aicl_count = 0;\n\tif (hvdcp_status & CHECK_HVDCP_9V_12V) {"
-          assert s.count(a) == 1, "anchor tidak cocok"
-          log = ("\t{\n\t\tu8 r12 = 0;\n"
-                 "\t\tsmb1351_read_reg(chip, HVDCP_BATT_MISSING_CTRL_REG, &r12);\n"
-                 "\t\tpr_err(\"CEK9V reg12=0x%02x status7=0x%02x\\n\", r12, hvdcp_status);\n\t}\n")
-          open(p, "w").write(s.replace(a, log + a))
-          PYEOF
 
       - name: Build
         working-directory: kernel
@@ -173,9 +156,10 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
 
-          printf 'CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_OVERLAY_FS=y\n' >> "arch/arm64/configs/$DEFCONFIG"
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_KSU_SUSFS=y\n# CONFIG_KSU_SUSFS_TRY_UMOUNT is not set\nCONFIG_OVERLAY_FS=y\n' >> "arch/arm64/configs/$DEFCONFIG"
           make "${MAKE_ARGS[@]}" "$DEFCONFIG"
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y' out/.config
 
           # Urutan penting: header SELinux dulu, lalu KSU (menambal source), baru full build
           set -o pipefail
@@ -192,7 +176,7 @@ jobs:
           cp kernel/out/arch/arm64/boot/Image.gz ak3/
           cat > ak3/anykernel.sh <<'EOF'
           properties() { '
-          kernel.string=LineageOS 20 merlinx + KernelSU-Next
+          kernel.string=LineageOS 20 merlinx + KSUN + SuSFS
           do.devicecheck=1
           do.modules=0
           do.cleanup=1
@@ -208,13 +192,13 @@ jobs:
           split_boot;
           flash_boot;
           EOF
-          cd ak3 && zip -r9 ../LOS20-merlinx-KSUN.zip .
+          cd ak3 && zip -r9 ../LOS20-merlinx-KSUN-SuSFS.zip .
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
-          name: LOS20-merlinx-KSUN
-          path: LOS20-merlinx-KSUN.zip
+          name: LOS20-merlinx-KSUN-SuSFS
+          path: LOS20-merlinx-KSUN-SuSFS.zip
 
       - name: Upload log
         if: always()
